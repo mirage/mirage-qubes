@@ -138,9 +138,20 @@ module Qrexec = struct
     | `Unknown_version x -> x
 
 
+  (* Data chunks are at most 64 KiB (MAX_DATA_CHUNK_V3). Control messages from
+     dom0 carry exec_params plus a command line of up to MAX_QREXEC_CMD_LEN
+     bytes, which qrexec-daemon may grow when it expands "DEFAULT:" into the
+     default user name, so leave some headroom above 64 KiB. *)
+  let max_frame_len = 65536 + 1024
+
   module Framing = struct
     let header_size = sizeof_msg_header
-    let body_size_from_header h = get_msg_header_len h |> Int32.to_int
+    let body_size_from_header h =
+      let len = get_msg_header_len h in
+      if Int32.compare len 0l < 0 || Int32.compare len (Int32.of_int max_frame_len) > 0 then
+        Printf.ksprintf failwith "Invalid qrexec message length %ld" len
+      else
+        Int32.to_int len
   end
 end
 
@@ -779,10 +790,16 @@ http://ccrc.web.nthu.edu.tw/ezfiles/16/1016/img/598/v14n_xen.pdf
     let body_len = Int32.of_int sizeof_msg_window_hints in
     make_with_header ~window ~ty:MSG_CONFIGURE ~body_len body
 
+  let max_gui_body_size = 16 * 1024 * 1024
+
   module Framing = struct
     let header_size = sizeof_msg_header
-    let body_size_from_header _h =
-      get_msg_header_untrusted_len _h |> Int32.to_int
+    let body_size_from_header h =
+      let len = get_msg_header_untrusted_len h in
+      if Int32.compare len 0l < 0 || Int32.compare len (Int32.of_int max_gui_body_size) > 0 then
+        Printf.ksprintf failwith "Invalid GUI message length %ld" len
+      else
+        Int32.to_int len
   end
 end
 
@@ -878,9 +895,16 @@ module QubesDB = struct
         of_int32_le (Int32.of_int data_len) ;
     ]
 
+  let max_qdb_body_size = 65536
+
   module Framing = struct
     let header_size = sizeof_msg_header
-    let body_size_from_header h = get_msg_header_data_len h |> Int32.to_int
+    let body_size_from_header h =
+      let len = get_msg_header_data_len h in
+      if Int32.compare len 0l < 0 || Int32.compare len (Int32.of_int max_qdb_body_size) > 0 then
+        Printf.ksprintf failwith "Invalid QubesDB message length %ld" len
+      else
+        Int32.to_int len
   end
 end
 

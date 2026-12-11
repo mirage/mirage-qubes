@@ -116,12 +116,16 @@ module Flow = struct
     match i with
     | Some i ->
         let retval = String.sub buf 0 i in
-        flow.stdin_buf <- String.sub flow.stdin_buf i (String.length buf-i);
+        flow.stdin_buf <- String.sub buf (i + 1) (String.length buf - i - 1);
         Lwt.return (`Ok retval)
     | None ->
-        read_raw flow >>!= fun buf ->
-        flow.stdin_buf <- flow.stdin_buf ^ buf;
-        read_line flow
+        read_raw flow >>!= fun chunk ->
+        flow.stdin_buf <- flow.stdin_buf ^ chunk;
+        if not (String.contains chunk '\n')
+           && String.length flow.stdin_buf > max_data_chunk flow.version then
+          Lwt.fail (Failure "qrexec: line exceeds max_data_chunk")
+        else
+          read_line flow
 
   let close flow return_code =
     let msg = Formats.of_int32_le (Int32.of_int return_code) in
@@ -161,7 +165,12 @@ module Client_flow = struct
       t.stderr_buf <- t.stderr_buf ^ data;
       Lwt.return (`Ok t)
     | `Ok (`Data_exit_code, data) ->
-      Lwt.return (`Exit_code (Formats.Qrexec.get_exit_status_return_code data))
+      if String.length data < Formats.Qrexec.sizeof_exit_status then (
+        Log.err (fun f -> f "short DATA_EXIT_CODE (%d bytes); closing connection" (String.length data));
+        QV.disconnect t.dstream >>= fun () ->
+        Lwt.return `Eof
+      ) else
+        Lwt.return (`Exit_code (Formats.Qrexec.get_exit_status_return_code data))
     | `Ok (ty, _) ->
       Log.err Formats.Qrexec.(fun f -> f "unexpected message of type %ld (%s) received; \
                                           closing connection" (int_of_type ty) (string_of_type ty));
@@ -218,6 +227,8 @@ let recv_hello t =
   recv t >>= function
   | `Eof -> Fmt.failwith "End-of-file waiting for msg_hello"
   | `Ok (`Hello, resp) ->
+    if String.length resp < sizeof_peer_info then
+      Fmt.failwith "Short msg_hello (%d bytes)" (String.length resp);
     let peer_version = get_peer_info_version resp in
     Lwt.return (version_of_int peer_version)
   | `Ok (ty, _) -> Fmt.failwith "Expected msg_hello, got %ld" (int_of_type ty)
@@ -270,10 +281,6 @@ let with_flow ~ty ~domid ~port fn =
       Lwt.return_unit
     )
 
-let port_of_int i =
-  match Int32.to_string i |> Vchan.Port.of_string with
-  | Ok p -> p
-  | Error (`Msg msg) -> failwith msg
 
 let parse_cmdline cmd =
   if cmd.[String.length cmd - 1] <> '\x00' then
@@ -287,9 +294,19 @@ let parse_cmdline cmd =
 
 let exec t ~ty ~handler msg =
   Lwt.async (fun () ->
-    let domid = get_exec_params_connect_domain msg |> Int32.to_int in
-    let port = get_exec_params_connect_port msg |> port_of_int in
     let len = String.length msg in
+    if len < sizeof_exec_params then (
+      Log.err (fun f -> f "Short exec_params message (%d bytes)" len);
+      Lwt.return_unit
+    ) else
+    match Int32.to_string (get_exec_params_connect_port msg) |> Vchan.Port.of_string with
+    | Error (`Msg err) ->
+      Log.err (fun f -> f "Invalid vchan port in exec_params: %s" err);
+      let reply = String.sub msg 0 sizeof_exec_params in
+      (send t.t ~version:t.version ~ty:`Connection_terminated reply >|= function
+       | `Ok () | `Eof -> ())
+    | Ok port ->
+    let domid = get_exec_params_connect_domain msg |> Int32.to_int in
     let cmdline = String.sub msg sizeof_exec_params (len - sizeof_exec_params) in
     Log.debug (fun f -> f "Execute %S" cmdline);
     Lwt.finalize
@@ -309,35 +326,51 @@ let exec t ~ty ~handler msg =
   )
 
 let start_connection params clients =
+  if String.length params < sizeof_exec_params then (
+    Log.err (fun f -> f "Short service_connect message (%d bytes)" (String.length params));
+    Lwt.return_unit
+  ) else
   let domid = Formats.Qrexec.get_exec_params_connect_domain params in
   let port = Formats.Qrexec.get_exec_params_connect_port params in
   let request_id = String.sub params sizeof_exec_params (String.length params - sizeof_exec_params) in
+  let fail_client msg =
+    match Hashtbl.find_opt clients request_id with
+    | Some client ->
+      Hashtbl.remove clients request_id;
+      client (`Error msg)
+    | None ->
+      Log.debug (fun f -> f "request_id %S without client" request_id);
+      Lwt.return_unit
+  in
   Log.debug (fun f -> f "service_connect message received: domain %lu, port %lu, request_id %S" domid port request_id);
   Log.debug (fun f -> f "Connecting...");
   match Vchan.Port.of_string (Int32.to_string port) with
   (* XXX: When does this ever happen? *)
-  | Error (`Msg msg) ->
-    begin match Hashtbl.find_opt clients request_id with
-      | Some client ->
-        Hashtbl.remove clients request_id;
-        client (`Error msg)
-      | None ->
-        Log.debug (fun f -> f "request_id %S without client" request_id);
-        Lwt.return_unit
-    end
+  | Error (`Msg msg) -> fail_client msg
   | Ok port ->
-    QV.server ~domid:(Int32.to_int domid) ~port () >>= fun remote ->
-    send_hello remote >>= fun () ->
-    recv_hello remote >>= fun peer_version ->
-    let version = negotiate_version peer_version in
-    Log.debug (fun f -> f "server connected on port %s, using protocol version %ld" (Vchan.Port.to_string port) (int_of_version version));
-    match Hashtbl.find_opt clients request_id with
-    | Some client ->
-      Hashtbl.remove clients request_id;
-      client (`Ok (Client_flow.create ~version remote))
-    | None ->
-        Log.debug (fun f -> f "request_id %S without client" request_id);
-        Lwt.return_unit
+    Lwt.try_bind
+      (fun () ->
+        QV.server ~domid:(Int32.to_int domid) ~port () >>= fun remote ->
+        Lwt.catch
+          (fun () ->
+            send_hello remote >>= fun () ->
+            recv_hello remote >|= fun peer_version ->
+            let version = negotiate_version peer_version in
+            (remote, version))
+          (fun ex -> QV.disconnect remote >>= fun () -> Lwt.reraise ex))
+      (fun (remote, version) ->
+        Log.debug (fun f -> f "server connected on port %s, using protocol version %ld" (Vchan.Port.to_string port) (int_of_version version));
+        match Hashtbl.find_opt clients request_id with
+        | Some client ->
+          Hashtbl.remove clients request_id;
+          client (`Ok (Client_flow.create ~version remote))
+        | None ->
+          Log.debug (fun f -> f "request_id %S without client" request_id);
+          QV.disconnect remote)
+      (fun ex ->
+        Log.warn (fun f -> f "Error connecting service_connect (domain %lu, port %s): %s"
+          domid (Vchan.Port.to_string port) (Printexc.to_string ex));
+        fail_client (Printexc.to_string ex))
 
 let noop_handler ~user:_ cmd _flow =
   match cmd with

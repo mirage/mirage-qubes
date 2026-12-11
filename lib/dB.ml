@@ -56,7 +56,7 @@ let recv t =
     | None -> Fmt.failwith "Invalid message type %d" ty
     | Some ty -> ty in
   let path = get_msg_header_path hdr in
-  let path = String.sub path 0 (String.index path '\x00') in
+  let path = match String.index_opt path '\x00' with Some i -> String.sub path 0 i | None -> path in
   Lwt.return (ty, path, data)
 
 let values_for_key store key =
