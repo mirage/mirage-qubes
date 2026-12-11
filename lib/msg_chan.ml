@@ -24,6 +24,9 @@ module Make (F : Formats.FRAMING) = struct
   }
 
   let rec read_exactly t size =
+    if size < 0 then
+      fail (Failure (Printf.sprintf "Msg_chan: negative read size %d" size))
+    else
     let avail = String.length t.buffer in
     if avail >= size then (
       let retval = String.sub t.buffer 0 size in

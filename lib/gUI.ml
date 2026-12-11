@@ -79,17 +79,12 @@ let decode_MSG_CLOSE buf =
   Window_close
 
 let decode_CLIPBOARD_DATA buf =
-  Log.warn (fun f -> f "Event: CLIPBOARD_DATA: %a" Ohex.pp buf);
-  let len = get_msg_clipboard_data_len buf |> Int32.to_int in
-  match
-    Int32.compare (get_msg_clipboard_data_len buf) 0l = -1
-    || String.length buf + sizeof_msg_clipboard_data <> len with
-  | true ->
-    Logs.warn (fun m -> m "Got invalid CLIPBOARD_DATA msg from dom0");
-    UNIT ()
-  | false ->
-    (* TODO expose the window id of the recipient window *)
-    Clipboard_data (String.sub buf sizeof_msg_clipboard_data len)
+  Log.debug (fun f -> f "Event: CLIPBOARD_DATA (%d bytes)" (String.length buf));
+  (* dom0's gui-daemon sends the clipboard as raw bytes right after the
+     message header (hdr.untrusted_len = len); there is no inner
+     window_id/len struct, and Msg_chan already read exactly that many bytes. *)
+  (* TODO expose the window id of the recipient window *)
+  Clipboard_data buf
 
 let int32_of_window (w : window) : int32 = w.no
 
